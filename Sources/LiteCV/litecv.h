@@ -157,6 +157,7 @@ LCV_s32 LCV_GetPerspectiveTransform(const LCV_Point2f src[4],
 /*
  * 由 3 对点求仿射矩阵 M（src -> dst），等价于 cv::getAffineTransform。
  * 返回的 M 为 3x3，最后一行固定为 (0,0,1)。
+ * 输入含 NaN/Inf 返回 LCV_ERR_ARG；三点共线/重合返回 LCV_ERR_SINGULAR。
  */
 LCV_s32 LCV_GetAffineTransform(const LCV_Point2f src[3],
                                const LCV_Point2f dst[3],
@@ -165,6 +166,7 @@ LCV_s32 LCV_GetAffineTransform(const LCV_Point2f src[3],
 /*
  * 生成绕 center 旋转 angle_deg 度并缩放 scale 的仿射矩阵，
  * 等价于 cv::getRotationMatrix2D（angle 正值为逆时针，图像坐标系 y 向下）。
+ * center/angle_deg/scale 非有限值（NaN/Inf）返回 LCV_ERR_ARG；scale == 0 返回 LCV_ERR_SINGULAR。
  */
 LCV_s32 LCV_GetRotationMatrix2D(const LCV_Point2f *center,
                                 float angle_deg,
@@ -211,6 +213,10 @@ LCV_s32 LCV_TransformPoints(const LCV_Mat3 *H,
  *   - 最近邻使用“四舍六入五成双”（0.5 取偶）的取整方式；
  *   - 目标图与源图的内存区域不能重叠。
  *   - 目标图在计算前不会被清零；所有像素都会被写入。
+ *
+ * 说明：本函数 = LCV_WarpPlanInit + LCV_WarpPlanRun，每次调用都会做一次 float 求逆
+ * （非 INVERSE_MAP 时）与定点化。参数固定的实时循环请改用 LCV_WarpPlanInit + 每帧
+ * LCV_WarpPlanRun，把 float 部分移出逐帧路径（见文件下方的 LCV_WarpPlan）。
  */
 LCV_s32 LCV_WarpPerspective(const LCV_Image *src,
                             LCV_Image *dst,
@@ -232,6 +238,79 @@ LCV_s32 LCV_WarpAffine(const LCV_Image *src,
                        LCV_u8 border_mode,
                        LCV_u32 border_value,
                        LCV_u32 flags);
+
+/* ------------------------------------------------------------------ */
+/* 预计算 warp 计划（把 float 运算移出逐帧路径）                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * LCV_WarpPlan 保存一次 warp 所需的全部“与帧无关”的信息：
+ *   - H(目标->源) 求逆、归一化、定点化后的 Q16 系数（a..i）；
+ *   - 目标尺寸、像素格式、插值/边界参数（建计划时绑定，运行时不再传）。
+ * 初始化时调一次 LCV_WarpPlanInit / LCV_WarpPlanInitBirdseye（允许 float），
+ * 之后每帧只调 LCV_WarpPlanRun —— 该函数内没有任何浮点运算、不做矩阵求逆、
+ * 不做系数归一化；常见情形（整行 y 不变 + 常量边界）还会走按 插值x格式 特化的
+ * 整行快速路径。
+ *
+ * 约束：
+ *   - 计划与 src_w/src_h/dst_w/dst_h/format 绑定，Run 时会校验图像参数，不一致返回 LCV_ERR_ARG
+ *     （格式不一致返回 LCV_ERR_FORMAT）；尺寸/格式/相机参数变了必须重建计划；
+ *   - 建好后只读，可放在 data/edata，也可多个缓冲共用；不要每帧重建（重建等于退回旧接口）。
+ */
+typedef struct
+{
+    LCV_s32 a, b, c;        /* x 分子：a*s + b*t + c，Q16，单位=源像素      */
+    LCV_s32 d, e, f;        /* y 分子：d*s + e*t + f，Q16，单位=源像素      */
+    LCV_s32 g, h, i;        /* 分母：g*s + h*t + i，Q16（>= 65536）         */
+    LCV_u16 src_w;          /* 源图宽度（像素）                              */
+    LCV_u16 src_h;          /* 源图高度（像素）                              */
+    LCV_u16 dst_w;          /* 目标图宽度（像素）                            */
+    LCV_u16 dst_h;          /* 目标图高度（像素）                            */
+    LCV_u32 border_value;   /* 常量边界值（已按 format 截断）                */
+    LCV_u8  format;         /* LCV_FMT_*，与图像格式绑定                     */
+    LCV_u8  interpolation;  /* LCV_INTER_*                                   */
+    LCV_u8  border_mode;    /* LCV_BORDER_*                                  */
+    LCV_u8  roi_corners_in; /* birdseye：ROI 四角落回源图内的个数 0..4；     */
+                            /* 透视计划固定为 0xFF（不适用）                 */
+    LCV_u8  reserved[4];
+} LCV_WarpPlan;
+
+/*
+ * 由 3x3 矩阵建计划，M/flags 语义与 LCV_WarpPerspective 完全相同：
+ *   flags 不含 LCV_WARP_INVERSE_MAP：M 为 源->目标，内部求逆一次；
+ *   flags 含 LCV_WARP_INVERSE_MAP ：M 直接是 目标->源，不需求逆。
+ * 返回码：LCV_ERR_ARG（空指针/尺寸为 0/插值或边界非法/flags 非法）、
+ *         LCV_ERR_RANGE（尺寸过大或系数超定点范围）、LCV_ERR_SINGULAR（M 奇异）、
+ *         LCV_ERR_GEOMETRY（目标画幅跨过地平线/奇异线）、LCV_ERR_FORMAT（未知格式）。
+ */
+LCV_s32 LCV_WarpPlanInit(LCV_WarpPlan *plan,
+                         LCV_u16 src_w, LCV_u16 src_h,
+                         LCV_u16 dst_w, LCV_u16 dst_h,
+                         const LCV_Mat3 *M, LCV_u32 flags,
+                         LCV_u8 format, LCV_u8 interpolation,
+                         LCV_u8 border_mode, LCV_u32 border_value);
+
+/*
+ * 由相机参数 + 地面 ROI 建俯视图计划，语义与 LCV_BirdseyeHomography / LCV_WarpBirdseye 相同。
+ * 额外统计“ROI 是否都在相机视野内”：把目标图四个角像素 (0,0)、(dst_w-1,0)、(0,dst_h-1)、
+ * (dst_w-1,dst_h-1) 映射回源图，落在画幅 [-0.5, w-0.5] x [-0.5, h-0.5] 内的个数写入
+ * plan->roi_corners_in（0..4）。=4 表示整个 ROI 都被相机看到；<4 表示 ROI 有角点超出
+ * 画面，超出部分会被填成 border 常数（俯视图边缘是无效数据），应调整 ROI 或相机参数。
+ * 注意：该字段只是“提示”，返回值仍为 LCV_OK（除非几何本身非法）。
+ */
+LCV_s32 LCV_WarpPlanInitBirdseye(LCV_WarpPlan *plan,
+                                 LCV_u16 src_w, LCV_u16 src_h,
+                                 LCV_u16 dst_w, LCV_u16 dst_h,
+                                 const LCV_Camera *cam, const LCV_GroundRoi *roi,
+                                 LCV_u8 format, LCV_u8 interpolation,
+                                 LCV_u8 border_mode, LCV_u32 border_value);
+
+/*
+ * 按预计算计划执行一次 warp（逐帧路径，无浮点）。
+ * 规则与 LCV_WarpPerspective 相同：src/dst 像素尺寸与格式必须与计划一致，
+ * stride 可为 0，src/dst 不得重叠；所有目标像素都会被写入。
+ */
+LCV_s32 LCV_WarpPlanRun(const LCV_Image *src, LCV_Image *dst, const LCV_WarpPlan *plan);
 
 /* ------------------------------------------------------------------ */
 /* 相机几何 -> 俯视图                                                   */
