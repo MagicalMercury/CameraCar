@@ -18,12 +18,4 @@ LCV_s32 lcv_birdseye_backward(const LCV_Camera *cam,
                               LCV_u16 out_h,
                               LCV_Mat3 *h_dst2src);
 
-/* warp 核心：Hback 直接把目标像素映射到源像素 */
-LCV_s32 lcv_warp_backward(const LCV_Image *src,
-                          LCV_Image *dst,
-                          const LCV_Mat3 *h_dst2src,
-                          LCV_u8 interpolation,
-                          LCV_u8 border_mode,
-                          LCV_u32 border_value);
-
 #endif /* LITECV_INTERNAL_H */

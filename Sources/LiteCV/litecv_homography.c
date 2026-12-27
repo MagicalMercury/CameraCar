@@ -423,6 +423,13 @@ LCV_s32 LCV_GetAffineTransform(const LCV_Point2f src[3],
     u1 = dst[1].x; v1 = dst[1].y;
     u2 = dst[2].x; v2 = dst[2].y;
 
+    /* 输入校验：任何一点含 NaN/Inf 都直接拒绝，避免把 NaN 写进矩阵后延迟暴露 */
+    if (!lcv_finite2(x0, y0) || !lcv_finite2(x1, y1) || !lcv_finite2(x2, y2)
+        || !lcv_finite2(u0, v0) || !lcv_finite2(u1, v1) || !lcv_finite2(u2, v2))
+    {
+        return LCV_ERR_ARG;
+    }
+
     den = x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1);
     if (!(den == den) || (float)fabs((double)den) < 1.0e-12f)
     {
@@ -453,6 +460,15 @@ LCV_s32 LCV_GetRotationMatrix2D(const LCV_Point2f *center,
     {
         return LCV_ERR_ARG;
     }
+    /* 入参校验：NaN/Inf 一律拒绝；scale == 0 得到奇异矩阵 */
+    if (!lcv_finite2(center->x, center->y) || !lcv_finite2(angle_deg, scale))
+    {
+        return LCV_ERR_ARG;
+    }
+    if (scale == 0.0f)
+    {
+        return LCV_ERR_SINGULAR;
+    }
     rad = angle_deg * (LCV_PI_F / 180.0f);
     ca = (float)cos((double)rad);
     sa = (float)sin((double)rad);
@@ -481,10 +497,15 @@ LCV_s32 LCV_TransformPoint(const LCV_Mat3 *H,
     {
         return LCV_ERR_ARG;
     }
+    if (!lcv_finite2(x, y))
+    {
+        return LCV_ERR_ARG;
+    }
     u = H->m[0] * x + H->m[1] * y + H->m[2];
     v = H->m[3] * x + H->m[4] * y + H->m[5];
     w = H->m[6] * x + H->m[7] * y + H->m[8];
-    if (!(w == w) || (float)fabs((double)w) < 1.0e-20f)
+    /* u/v 也要查：只有 m[0..5] 含 NaN 时 w 仍可能正常 */
+    if (!(u == u) || !(v == v) || !(w == w) || (float)fabs((double)w) < 1.0e-20f)
     {
         return LCV_ERR_SINGULAR;
     }
